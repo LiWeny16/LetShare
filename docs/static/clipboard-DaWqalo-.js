@@ -1,0 +1,1 @@
+import{t as e}from"./share-WiOfnkzW.js";export{e as readClipboard};

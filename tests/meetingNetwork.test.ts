@@ -3,8 +3,22 @@ import assert from "node:assert/strict";
 import {
   nextVideoAdaptationLevel,
   networkIsCongested,
+  subscriptionPhase,
   type VideoAdaptationLevel,
 } from "../src/app/libs/meeting/meetingNetwork";
+
+test("a listening member waits for media, and silence does not invalidate a connected live track", () => {
+  const idle = { muted: true, cameraOn: false, screenOn: false };
+  const speaking = { ...idle, muted: false };
+  assert.equal(subscriptionPhase(idle, undefined, false), "idle");
+  assert.equal(subscriptionPhase({ ...idle, screenOn: true }, undefined, false), "negotiating");
+  assert.equal(subscriptionPhase({ ...idle, cameraOn: true }, undefined, false), "negotiating");
+  assert.equal(subscriptionPhase(speaking, undefined, false), "negotiating");
+  assert.equal(subscriptionPhase(speaking, "connecting", true), "negotiating");
+  assert.equal(subscriptionPhase(speaking, "connected", false), "negotiating");
+  assert.equal(subscriptionPhase(speaking, "connected", true), "ready");
+  assert.equal(subscriptionPhase(idle, "connected", false), "ready");
+});
 
 test("network quality enters congestion mode on bandwidth, loss, or RTT pressure", () => {
   assert.equal(networkIsCongested({ qualityLimitationReason: "bandwidth" }), true);

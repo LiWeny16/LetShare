@@ -7,6 +7,7 @@ import type {
 } from "./callSession";
 import type { VideoCodecPrioritySetting } from "./videoCapture";
 import { configurePublishPeerConnection } from "../meeting/meetingSdp";
+import { egressVideoLimit, isEgressLevel, updateVoiceBandwidth, type EgressLevel } from "./voiceBandwidth";
 import { dump } from "../../../diagnostics/index";
 import { mergeRemoteCallStream } from "./remoteStream";
 
@@ -59,6 +60,8 @@ export class CallSfuSession {
   private transport: CallTransport = "public";
   private localStream: MediaStream | null = null;
   private publishPc: RTCPeerConnection | null = null;
+  private egressLevel: EgressLevel = 0;
+  private videoLimitKbps: number | null = null;
   private subscribers = new Map<string, RTCPeerConnection>();
   private subscribed = new Set<string>();
   private subscriberOfferQueues = new Map<string, string[]>();
@@ -460,6 +463,13 @@ export class CallSfuSession {
   handleSignal(type: string, rawData: any): void {
     if (this.ended) return;
     const data = rawData?.data && typeof rawData.data === "object" ? rawData.data : rawData;
+    const level = type === "meeting:bandwidth" ? data?.level
+      : type === "meeting:membership:snapshot" ? data?.egressLevel : undefined;
+    if (isEgressLevel(level) && this.egressLevel !== level) {
+      this.egressLevel = level;
+      if (this.publishPc) void updateVoiceBandwidth(this.publishPc, 2, undefined, level);
+      this.setVideoBitrateLimit(this.videoLimitKbps);
+    }
     switch (type) {
       case "meeting:info":
         if (data?.joined === true) this.joined = true;
@@ -495,7 +505,13 @@ export class CallSfuSession {
           const pc = this.publishPc;
           if (!pc || !data?.sdp) return;
           void pc.setRemoteDescription({ type: "answer", sdp: data.sdp })
-            .then(() => this.flushPendingIce("publish", pc))
+            .then(() => {
+              if (pc === this.publishPc) {
+                void updateVoiceBandwidth(pc, 2, undefined, this.egressLevel);
+                if (this.egressLevel) this.setVideoBitrateLimit(this.videoLimitKbps);
+              }
+              return this.flushPendingIce("publish", pc);
+            })
             .then(() => this.maybeActivate())
             .catch(() => {
               // 发布 answer 应用失败：reconnecting 必须同时武装恢复窗口，
@@ -621,11 +637,14 @@ export class CallSfuSession {
   }
 
   setVideoBitrateLimit(kbps: number | null): void {
+    this.videoLimitKbps = kbps;
+    const limit = Math.min(kbps ? kbps * 1000 : Infinity, egressVideoLimit(this.egressLevel, 2) ?? Infinity);
     for (const sender of this.publishPc?.getSenders() ?? []) {
       if (sender.track?.kind !== "video") continue;
       const params = sender.getParameters();
       if (!params.encodings?.length) continue;
-      if (kbps) params.encodings[0].maxBitrate = kbps * 1000;
+      if (Number.isFinite(limit)) params.encodings[0].maxBitrate = limit;
+      else delete params.encodings[0].maxBitrate;
       void sender.setParameters(params).catch(() => undefined);
     }
   }
@@ -738,6 +757,7 @@ export class CallSfuSession {
       if (!pc) continue;
       try {
         const stats = await pc.getStats();
+        if (pc === this.publishPc) void updateVoiceBandwidth(pc, 2, stats, this.egressLevel);
         stats.forEach((report) => reports.push(report as StatsReport));
       } catch { /* stats are diagnostic only */ }
     }

@@ -1,5 +1,17 @@
 export type VideoAdaptationLevel = 0 | 1 | 2;
 
+/** Media intent, SDP negotiation and actual transport failure are distinct.
+ * A live receiver can be temporarily muted by DTX or a microphone switch. */
+export function subscriptionPhase(
+  media: { muted: boolean; cameraOn: boolean; screenOn: boolean } | undefined,
+  transport: RTCPeerConnectionState | undefined,
+  hasLiveAudioTrack: boolean,
+): "idle" | "negotiating" | "ready" {
+  if (!transport && media?.muted && !media.cameraOn && !media.screenOn) return "idle";
+  if (transport !== "connected") return "negotiating";
+  return media?.muted === false && !hasLiveAudioTrack ? "negotiating" : "ready";
+}
+
 export type MeetingNetworkMetrics = {
   availableOutgoingBitrate?: number;
   packetsLostRatio?: number;

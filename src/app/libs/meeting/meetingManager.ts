@@ -21,12 +21,14 @@ import { fetchTurnCredentials, type TurnIceServer } from "@App/libs/connection/p
 import alertUseMUI from "@App/libs/tools/alert";
 import i18n from "@App/libs/i18n/i18n";
 import { configurePublishPeerConnection } from "./meetingSdp";
+import { egressVideoLimit, isEgressLevel, updateVoiceBandwidth, type EgressLevel } from "../call/voiceBandwidth";
 import { upsertRemoteTrack } from "./remoteTrackIdentity";
 import { limitMeetingTitle } from "./meetingTitle";
 import { meetingConnectionState, meetingPeerConnectionConstructor } from "./meetingCompat";
 import { acquireMeetingAudio, acquireMeetingMedia, acquireMeetingVideo, mediaErrorKind, microphoneErrorKind, type MicrophoneError } from "./meetingMedia";
 import {
   nextVideoAdaptationLevel,
+  subscriptionPhase,
   type MeetingNetworkMetrics,
   type VideoAdaptationLevel,
 } from "./meetingNetwork";
@@ -352,6 +354,7 @@ class MeetingManagerImpl implements MeetingManager {
   private screenSender: RTCRtpSender | null = null;
   private adaptiveVideoTimer: number | null = null;
   private videoAdaptationLevel: VideoAdaptationLevel = 0;
+  private egressLevel: EgressLevel = 0;
   private previousNetworkStats: { packetsSent: number; packetsLost: number } | null = null;
   private networkSampleInFlight = false;
   private subscribers = new Map<string, RTCPeerConnection>(); // 成员 uniqId → 订阅 PC
@@ -531,6 +534,11 @@ class MeetingManagerImpl implements MeetingManager {
     this.meetingHeartbeatTimer = window.setInterval(() => {
       if (this.isCurrentMeeting(roomId, this.lifecycle)) {
         this.sendMeeting("meeting:heartbeat", {}, roomId);
+        // Renew before a late join or network switch needs new candidates.
+        // Disabled TURN endpoints do not get polled by the heartbeat.
+        if (this.meetingTurnExpiresAt > 0 && this.meetingTurnExpiresAt <= Date.now() + 60_000) {
+          void this.ensureMeetingTurnServers();
+        }
       }
     }, 10_000);
   }
@@ -967,20 +975,34 @@ class MeetingManagerImpl implements MeetingManager {
     }
   }
 
+  private applyEgressLevel(level: unknown): void {
+    if (!isEgressLevel(level) || this.egressLevel === level) return;
+    this.egressLevel = level;
+    if (!this.pc) return;
+    void updateVoiceBandwidth(this.pc, this.state.members.length + 1, undefined, level);
+    void this.applyVideoSenderParameters(this.pc).catch(() => undefined);
+  }
+
   private async applyVideoSenderParameters(pc: RTCPeerConnection | null): Promise<void> {
     if (!pc) return;
     const value = settingsStore.get("videoMaxBitrate") ?? "auto";
     const configuredBitrate = value === "auto" ? null : Number(value) * 1000;
     const adaptationBitrate = this.videoAdaptationLevel === 1 ? 650_000 : this.videoAdaptationLevel === 2 ? 320_000 : null;
     const screenAdaptationBitrate = this.videoAdaptationLevel === 1 ? 1_200_000 : this.videoAdaptationLevel === 2 ? 700_000 : null;
+    const sources = this.state.members.reduce((count, member) =>
+      count + Number(!!member.media?.cameraOn) + Number(!!member.media?.screenOn), 0)
+      + pc.getSenders().filter((s) => s.track?.kind === "video").length;
+    const sharedLimit = egressVideoLimit(this.egressLevel, this.state.members.length + 1, sources);
     for (const sender of pc.getSenders()) {
       if (sender.track?.kind !== "video") continue;
       const params = sender.getParameters();
       if (!params.encodings || params.encodings.length === 0) continue;
       const adaptiveLimit = sender === this.screenSender ? screenAdaptationBitrate : adaptationBitrate;
-      const maxBitrate = configuredBitrate && adaptiveLimit
+      const localLimit = configuredBitrate && adaptiveLimit
         ? Math.min(configuredBitrate, adaptiveLimit)
         : configuredBitrate ?? adaptiveLimit;
+      const maxBitrate = sharedLimit ? Math.min(sharedLimit, localLimit ?? Infinity) : localLimit;
+      if (params.encodings.every((encoding) => encoding.maxBitrate === (maxBitrate ?? undefined))) continue;
       params.encodings = params.encodings.map((encoding) => ({
         ...encoding,
         ...(maxBitrate ? { maxBitrate } : { maxBitrate: undefined }),
@@ -1011,6 +1033,10 @@ class MeetingManagerImpl implements MeetingManager {
     this.networkSampleInFlight = true;
     try {
       const stats = await pc.getStats();
+      if (this.pc !== pc) return;
+      void updateVoiceBandwidth(pc, this.state.members.length + 1, stats, this.egressLevel);
+      if (this.egressLevel) await this.applyVideoSenderParameters(pc);
+      if (this.pc !== pc) return;
       let availableOutgoingBitrate: number | undefined;
       let qualityLimitationReason: string | undefined;
       let rttMs: number | undefined;
@@ -1491,7 +1517,7 @@ class MeetingManagerImpl implements MeetingManager {
           // 恢复成功：清计数（下次断连重新有界重试），并刷新可能已过期的 TURN 凭据
           this.publishRecoveryAttempts = 0;
           this.publishReconnecting = false;
-          void this.ensureMeetingTurnServers().then(() => this.applyTurnToMeetingPcs());
+          void this.ensureMeetingTurnServers();
         } else if (meetingConnectionState(pc) === "disconnected" || meetingConnectionState(pc) === "failed") {
           this.beginPublishRecovery(expectedRoomId, expectedLifecycle);
         }
@@ -1576,7 +1602,6 @@ class MeetingManagerImpl implements MeetingManager {
           this.ensureMeetingTurnServers(),
           new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
         ]);
-        this.applyTurnToMeetingPcs();
         if (!this.isCurrentMeeting(roomId, lifecycle) || this.pc !== pc) return;
         await this.enqueuePublishOffer(pc, roomId, lifecycle, { iceRestart: true });
       } catch (error) {
@@ -1646,6 +1671,7 @@ class MeetingManagerImpl implements MeetingManager {
   }
 
   private clearSubscribers(): void {
+    this.egressLevel = 0;
     this.clearSubscriptionRetry();
     this.clearAllDegradedTimers();
     this.subscriptionRecoveryCycles.clear();
@@ -1707,19 +1733,29 @@ class MeetingManagerImpl implements MeetingManager {
     if (this.meetingTurnFetch) return this.meetingTurnFetch;
     // 上次拉取曾失败：短冷却避免轰击端点，但不无限静默 —— 无 TURN 时严格 NAT
     // 用户媒体直接建不起来（单通根因之一），冷却后必须允许重试。
-    if (this.meetingTurnServers.length === 0 && this.meetingTurnLastFetchAt > now - 5_000) return;
+    if (this.meetingTurnLastFetchAt > now - 5_000) return;
     this.meetingTurnFetch = (async () => {
       this.meetingTurnLastFetchAt = Date.now();
       try {
-        const response = await fetchTurnCredentials();
+        // A stalled HTTP request must not monopolize this shared promise
+        // across subsequent network changes or attempts to join.
+        const signal = typeof AbortSignal === "undefined" ? undefined : AbortSignal.timeout?.(8_000);
+        const response = await fetchTurnCredentials(signal);
         this.meetingTurnServers = (response.ice_servers ?? []).map((server: TurnIceServer) => ({
           urls: server.urls,
           username: server.username,
           credential: server.credential,
         }));
         this.meetingTurnExpiresAt = response.ttl_seconds > 0 ? Date.now() + response.ttl_seconds * 1000 : 0;
+        // One update per credential response, including a response that
+        // arrives after join's timeout. New PCs already use rtcConfig().
+        this.applyTurnToMeetingPcs();
         console.log(`[meeting] TURN 凭据已更新 ttl=${response.ttl_seconds}s servers=${this.meetingTurnServers.length}`);
       } catch (error) {
+        if (this.meetingTurnExpiresAt > Date.now()) {
+          console.warn("[meeting] TURN 续期失败，保留有效凭据", error);
+          return;
+        }
         this.meetingTurnServers = [];
         this.meetingTurnExpiresAt = 0;
         console.warn("[meeting] TURN 凭据拉取失败，退化为 STUN", error);
@@ -1731,7 +1767,10 @@ class MeetingManagerImpl implements MeetingManager {
   }
 
   // ── 订阅其它成员 ────────────────────────────────────────
-  private subscribeToPeer(memberId: string): void {
+  private subscribeToPeer(memberId: string, published?: boolean): void {
+    // The SFU sends an offer when the first packet arrives. Older servers
+    // omit this field, so retain the original request path for them.
+    if (published === false) return;
     const roomId = this.meetingChannel;
     const lifecycle = this.lifecycle;
     if (!this.isMeetingRoom(roomId) || !this.isCurrentMeeting(roomId, lifecycle) || this.subscribed.has(memberId) || memberId === this.clientId()) return;
@@ -1742,26 +1781,27 @@ class MeetingManagerImpl implements MeetingManager {
     request();
     let tries = 0;
     const timer = window.setInterval(() => {
+      if (this.subscriptionRetryTimers.get(memberId) !== timer) return;
       if (!this.isCurrentMeeting(roomId, lifecycle)) {
         this.clearSubscriptionRetry(memberId);
         return;
       }
       const pc = this.subscribers.get(memberId);
-      const connected = pc !== undefined && meetingConnectionState(pc) === "connected";
-      const expectsAudio = this.state.members.some((member) => member.uniqId === memberId && member.media?.muted === false);
+      const media = this.state.members.find((member) => member.uniqId === memberId)?.media;
       const hasAudio = this.state.remoteTracks.some((remote) =>
-        remote.uniqId === memberId && remote.kind === "audio" && remote.track?.readyState === "live" && !remote.track.muted,
+        remote.uniqId === memberId && remote.kind === "audio" && remote.track?.readyState === "live",
       );
-      // ontrack can run before the answer arrives at the SFU. The track alone
-      // cannot tell us whether this subscription is actually receiving media.
-      if (connected && (!expectsAudio || hasAudio)) {
+      const phase = subscriptionPhase(media, pc && meetingConnectionState(pc), hasAudio);
+      if (phase === "ready") {
         this.subscriptionRecoveryCycles.delete(memberId);
         this.clearSubscriptionRetry(memberId);
         return;
       }
-      if (++tries >= 5) {
+      if (phase === "idle" || ++tries >= 5) {
         this.clearSubscriptionRetry(memberId);
-        if (connected && expectsAudio) this.restartSubscriber(memberId);
+        // An unanswered request is not a subscription. Release the pending
+        // flag for the next publish event, without closing a live video PC.
+        if (!pc) this.subscribed.delete(memberId);
         return;
       }
       request();
@@ -1776,6 +1816,7 @@ class MeetingManagerImpl implements MeetingManager {
     if (!PeerConnection) return null;
     const pc = new PeerConnection(this.rtcConfig());
     this.subscribers.set(publisherId, pc);
+    this.subscribed.add(publisherId);
     const restartId = this.subscriberRestartIds.get(publisherId);
     pc.onicecandidate = (ev) => {
       if (ev.candidate && this.isCurrentMeeting(roomId, lifecycle) && this.subscribers.get(publisherId) === pc) {
@@ -1790,7 +1831,7 @@ class MeetingManagerImpl implements MeetingManager {
       if (!this.isCurrentMeeting(roomId, lifecycle) || this.subscribers.get(publisherId) !== pc) return;
       if (meetingConnectionState(pc) === "connected") {
         this.clearSubscriberDegradedTimer(publisherId);
-        void this.ensureMeetingTurnServers().then(() => this.applyTurnToMeetingPcs());
+        void this.ensureMeetingTurnServers();
         return;
       }
       // disconnected：不立即拆连接 —— 短暂抖动通常自行恢复。挂宽限观察，
@@ -1827,6 +1868,9 @@ class MeetingManagerImpl implements MeetingManager {
   // ── 信令接收（colabLib 转发：type=外层 meeting:*，data=内层 payload，channel=外层频道）──────────
   private handleSignal(type: string, data: any, channel?: string): void {
     switch (type) {
+      case "meeting:bandwidth":
+        if (isMeetingChannelEvent(channel, this.meetingChannel)) this.applyEgressLevel(data?.level);
+        return;
       case "meeting:info": {
         if (!isMeetingChannelEvent(channel, this.meetingChannel)) return;
         const host = data?.host as string | undefined;
@@ -2123,11 +2167,16 @@ class MeetingManagerImpl implements MeetingManager {
         const uniqId = typeof data?.uniqId === "string" ? data.uniqId : "";
         const media = this.parseMemberMedia(data);
         if (!uniqId || uniqId === this.clientId() || !media) return;
+        const previous = this.state.members.find((member) => member.uniqId === uniqId)?.media;
         this.state = {
           ...this.state,
           members: this.state.members.map((member) => member.uniqId === uniqId ? { ...member, media } : member),
         };
         this.emit();
+        if (previous && !this.subscribers.has(uniqId) &&
+            ((!media.muted && previous.muted) || (media.cameraOn && !previous.cameraOn) || (media.screenOn && !previous.screenOn))) {
+          this.subscribeToPeer(uniqId, data.published);
+        }
         return;
       }
       case "meeting:rename": {
@@ -2256,7 +2305,11 @@ class MeetingManagerImpl implements MeetingManager {
         if (this.pc.signalingState !== "have-local-offer") return;
         const pc = this.pc;
         void pc.setRemoteDescription({ type: "answer", sdp }).then(() => {
-          if (this.pc === pc && this.publishOfferPc === pc) this.flushMeetingIce("", pc);
+          if (this.pc === pc && this.publishOfferPc === pc) {
+            this.flushMeetingIce("", pc);
+            void updateVoiceBandwidth(pc, this.state.members.length + 1, undefined, this.egressLevel);
+            if (this.egressLevel) void this.applyVideoSenderParameters(pc).catch(() => undefined);
+          }
         }).catch(() => undefined);
         return;
       }
@@ -2285,11 +2338,11 @@ class MeetingManagerImpl implements MeetingManager {
         // 把原始房间成员当会议成员订阅，触发「房间内不存在发布者」级联（P0 根因）。
         if (!isMeetingChannelEvent(channel, this.meetingChannel)) return;
         if (!this.isMeetingRoom(this.meetingChannel) || this.state.stage === "idle" || this.state.stage === "leaving") return;
-        const members: Array<string | { uniqId?: string; userName?: string; media?: unknown }> = data?.members ?? [];
+        const members: Array<string | { uniqId?: string; userName?: string; media?: unknown; published?: boolean }> = data?.members ?? [];
         const normalized = members
           .map((member) => typeof member === "string"
-            ? { uniqId: member, name: undefined, media: this.defaultMemberMedia() }
-            : { uniqId: member?.uniqId ?? "", name: member?.userName, media: this.parseMemberMedia(member?.media) ?? this.defaultMemberMedia() })
+            ? { uniqId: member, name: undefined, media: this.defaultMemberMedia(), published: undefined }
+            : { uniqId: member?.uniqId ?? "", name: member?.userName, media: this.parseMemberMedia(member?.media) ?? this.defaultMemberMedia(), published: member?.published })
           .filter((member) => member.uniqId);
         let inviteStates = this.state.inviteStates;
         const currentMemberIds = new Set(normalized.map((member) => member.uniqId));
@@ -2297,16 +2350,20 @@ class MeetingManagerImpl implements MeetingManager {
         // 处理重连/迟到快照时的离会，不能只依赖单个 membership:changed。
         for (const member of this.state.members) {
           if (!currentMemberIds.has(member.uniqId)) {
+            this.closeSubscriber(member.uniqId);
+            this.subscriptionRecoveryCycles.delete(member.uniqId);
             inviteStates = clearHostInviteStateOnMemberLeave(inviteStates, member.uniqId);
           }
         }
         this.state = {
           ...this.state,
           members: normalized.filter((m) => m.uniqId !== this.clientId()).map((m) => ({ uniqId: m.uniqId, name: m.name, media: m.media })),
+          remoteTracks: this.state.remoteTracks.filter((track) => currentMemberIds.has(track.uniqId)),
           inviteStates,
         };
         this.emit();
-        normalized.filter((m) => m.uniqId !== this.clientId()).forEach((m) => this.subscribeToPeer(m.uniqId));
+        this.applyEgressLevel(data?.egressLevel);
+        for (const m of normalized) this.subscribeToPeer(m.uniqId, m.published);
         return;
       }
       case "meeting:membership:changed":
@@ -2332,7 +2389,7 @@ class MeetingManagerImpl implements MeetingManager {
           this.state = { ...this.state, members: list };
           this.emit();
           if (announceJoin) this.emitEvent({ type: "meeting:member-joined", data: { uniqId: memberUniqId, name: memberName } });
-          this.subscribeToPeer(memberUniqId);
+          this.subscribeToPeer(memberUniqId, data.published);
         } else if (data?.type === "leave" && memberUniqId) {
           this.closeSubscriber(memberUniqId);
           this.subscriptionRecoveryCycles.delete(memberUniqId);

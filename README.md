@@ -217,7 +217,7 @@ Production checklist:
 
 1. Set the env var `LETSHARE_TURN_SECRET` (any long random string; never commit it).
 2. Edit `server/configs/production.yaml` `turn.public_ip` to the server's public IP.
-3. Open firewall / security-group ports: `3478/udp` + `3478/tcp` (TURN/STUN listener) and `49160-49200/udp` (relay port range, adjustable via `turn.relay_port_min/max`).
+3. Before upgrading, allow `3478/udp` and `3478/tcp` for TURN/STUN and `49160-51207/udp` for the relay in the firewall, security group and any container port mappings. If only the previous range is open, set `LETSHARE_TURN_RELAY_PORT_MAX=49200` until you can expand it.
 4. Restart the backend; verify `curl https://<host>/api/turn-credentials` returns `ice_servers` (not 404).
 
 When TURN is disabled (`turn.enabled: false`), the endpoint returns 404 and clients use STUN and direct ICE candidates. Calls can still start, but clients that cannot reach the SFU directly have no relay fallback.
@@ -228,11 +228,44 @@ Local E2E (two isolated browser clients through the local SFU; set `LETSHARE_E2E
 pnpm test:e2e:call
 ```
 
+### Shared media bandwidth
+
+Set `server.egress_bps` or `LETSHARE_SERVER_EGRESS_BPS` to the server's outbound budget in bits per second. The default is 3,000,000. Zero disables global adaptation. Deploy the server and frontend together so publishers receive the new limits.
+
+Every 100 ms the SFU samples outgoing datagrams across rooms. On Linux it also samples the busiest non-loopback interface over 500 ms windows. It uses the larger rate to avoid counting the same traffic twice. Other platforms use the SFU measurement alone. WebSocket joins receive the current pressure level in their initial snapshot. Subsequent changes use `meeting:bandwidth`.
+
+| Smoothed usage | Microphone bitrate ceiling | Camera and screen share |
+| --- | --- | --- |
+| Below 70% | Existing room and network rules | Existing local limits |
+| 70% | 16 kbit/s | 1.2 Mbit/s divided by outgoing copies |
+| 85% | 12 kbit/s | 500 kbit/s divided by outgoing copies |
+| 95% | 10 kbit/s | 200 kbit/s divided by outgoing copies |
+
+The video estimates use the number of visible sources and recipients per meeting, with a 24 kbit/s minimum target before applying stricter local limits. Severe bursts bypass smoothing. A join requests extra headroom for three seconds on busy links. Recovery requires eight stable seconds per step and allows for the overhead of returning to smaller packets.
+
+At the two highest pressure levels the SFU can combine compatible adjacent 20 ms Opus frames using [RFC 6716 packet framing](https://www.rfc-editor.org/rfc/rfc6716.html#section-3.2) and honors [RFC 7587 maximum packet duration](https://www.rfc-editor.org/rfc/rfc7587.html#section-6.1). The last frame flushes after a 32 ms timer if a partner never arrives. Meeting recording receives the original packets. No speaker is selected for muting. The controller cannot reserve capacity at the ISP or force a browser to honor its encoder target.
+
+### Local 20-person voice capacity checks
+
+With 20 publishers and 380 subscriptions, collecting both UDP and TCP relay candidates can use 800 allocations on one network interface. The previous range had 41 ports. The new 2,048-port pool leaves space for overlapping connections during network changes. Adjust `turn.relay_port_min` and `turn.relay_port_max` to match your deployment.
+
+Run the following commands from `server/` with Go dependencies cached. Both tests use local sockets. They read capacity settings from the repository and do not require a running backend.
+
+```bash
+go test ./internal/handler -run '^TestTwentyConcurrentMeetingAdmissions$' -count=5
+go test -tags voice_capacity ./internal/sfu -run '^TestVoiceCapacity(ViaTURN)?$' -v -count=1 -timeout 5m
+go test -tags voice_capacity ./internal/sfu -run '^TestVoicePressure(ViaTURN)?$' -v -count=1 -timeout 5m
+```
+
+The first test checks concurrent WebSocket joins and each participant's roster. The second checks media delivery over direct ICE, then forces ten clients through TURN over UDP and ten over TCP. It sends synthetic 16 kbit/s speech payloads with two active speakers for six seconds and three for four seconds. After connection setup, a shared 3 Mbit/s limit with 150 ms of burst credit applies to IPv4/UDP packets leaving the SFU, including encrypted media, RTCP and ICE. TURN client encapsulation, signaling, video and public network conditions are outside this measurement.
+
+The pressure tests start six simultaneous speakers in a 15-member room and five in a 20-member room. They model a 100 ms encoder response delay and count original frames at every listener, including frames carried in combined packets. The TURN pressure test repeats the 20-member case through the local relay.
+
 ### Targeted call audio recovery regression (Windows)
 
 `pnpm test:e2e:call-audio-repair` uses installed Edge and Chrome in visible, isolated profiles. It checks both directions with synthetic microphone audio, actual SFU signaling, received samples, playback track replacement, and subscriber recovery. Browser audio is muted during the test; this does not check physical speakers or a Singapore–China route. The test closes one native subscriber PC and emits its connection-state notification to trigger recovery.
 
-Start the test backend in a separate PowerShell terminal from the repository root (ports 27771 and TURN 3478 must be free, with relay ports 49160–49200/udp available). Use this machine's active LAN IPv4 for the advertised SFU/relay address; a loopback address can leave forced-relay ICE checks unable to reach the SFU's interface-bound sockets. TURN listener URLs remain local to the fixture.
+Start the test backend in a separate PowerShell terminal from the repository root (ports 27771 and TURN 3478 must be free, with relay ports 49160–51207/udp available). Use this machine's active LAN IPv4 for the advertised SFU/relay address; a loopback address can leave forced-relay ICE checks unable to reach the SFU's interface-bound sockets. TURN listener URLs remain local to the fixture.
 
 ```powershell
 $env:MODE = "local"

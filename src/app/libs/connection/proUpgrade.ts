@@ -100,11 +100,11 @@ export interface TurnCredentialsResponse {
  * 返回完整响应（ice_servers + ttl_seconds）：调用方按 ttl 调度到期前续期。
  * 后端未启用 TURN 时（404）返回空凭据与 ttl=0，调用方按无 TURN 降级处理。
  */
-export async function fetchTurnCredentials(): Promise<TurnCredentialsResponse> {
+export async function fetchTurnCredentials(signal?: AbortSignal): Promise<TurnCredentialsResponse> {
 	// Node（单测）环境：与"TURN 未启用"同路降级，测试不发真实网络请求
 	// （注意 Node 24 也有全局 fetch，须用 window 判定浏览器环境）
 	if (typeof window === "undefined") return { ice_servers: [], ttl_seconds: 0 };
-	const resp = await fetch(`${turnApiBase()}/api/turn-credentials`);
+	const resp = await fetch(`${turnApiBase()}/api/turn-credentials`, { signal });
 	if (resp.status === 404) {
 		// TURN 服务未启用：降级为纯 STUN，不影响通话发起
 		return { ice_servers: [], ttl_seconds: 0 };
