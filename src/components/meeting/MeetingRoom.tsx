@@ -105,7 +105,7 @@ import { useMeetingFloatingDrag } from "./hooks/useMeetingFloatingDrag";
 import { useMeetingPanelResize } from "./hooks/useMeetingPanelResize";
 import { useSpeakingUsers, type SpeakingSource } from "./hooks/useSpeakingUsers";
 import { displayNameOf } from "./types";
-import type { MemberTileData, FormFactor } from "./types";
+import type { MemberTileData } from "./types";
 import { bindMeetingVideo } from "./videoBinding";
 import { MEETING_PANEL_GUTTER } from "./designTokens";
 import { isLowEndMeetingDevice, MeetingStageMotionContext } from "./meetingMotion";
@@ -150,15 +150,14 @@ export default function MeetingRoom({ onExit }: MeetingRoomProps) {
   const stageBackground = dark ? theme.palette.background.paper : "#FCFCFC";
   const panelBackground = dark ? theme.palette.background.paper : "#F9F9F9";
   const isMobileBp = useMediaQuery(theme.breakpoints.down("sm"));
-  const isTabletBp = useMediaQuery(theme.breakpoints.down("md"));
   const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   const [lowEndDevice] = useState(() => typeof navigator !== "undefined" && isLowEndMeetingDevice(navigator as Navigator & { deviceMemory?: number }));
-  const stageMotionEnabled = !lowEndDevice && !prefersReducedMotion;
-  const formFactor: FormFactor = isMobileBp ? "mobile" : isTabletBp ? "tablet" : "desktop";
-
   const state = meetingManager.getState();
+  // Avoid animating every tile across the gallery during a large join burst.
+  const stageMotionEnabled = !lowEndDevice && !prefersReducedMotion && state.members.length < 9;
   const [, force] = useState(0);
   const [focused, setFocused] = useState("");
+  const [galleryAnchor, setGalleryAnchor] = useState(0);
   useEffect(() => meetingManager.subscribe(() => force((x) => x + 1)), []);
   const [browserOnline, setBrowserOnline] = useState(() => typeof navigator === "undefined" || navigator.onLine);
   const [serverConnectionState, setServerConnectionState] = useState<MeetingServerConnectionState>(
@@ -320,6 +319,12 @@ export default function MeetingRoom({ onExit }: MeetingRoomProps) {
   }, [meetingId, title]);
 
   const [panelOpen, setPanelOpen] = useState(!isMobileBp);
+  const panelBeforeFocus = useRef(false);
+  // A desktop sidebar becomes an overlay on phones. Don't cover a running
+  // meeting when the window narrows or the device rotates into portrait.
+  useEffect(() => {
+    if (isMobileBp) setPanelOpen(false);
+  }, [isMobileBp]);
   const [panelTab, setPanelTab] = useState(0);
   const { panelWidth, setPanelWidth, panelRef, onPanelResizeStart, onPanelResizeMove, onPanelResizeEnd, onPanelResizeKeyDown } = useMeetingPanelResize(panelOpen, isMobileBp, setPanelOpen);
   const [legacyWhiteboardOn, setLegacyWhiteboardOn] = useState(false);
@@ -827,6 +832,7 @@ export default function MeetingRoom({ onExit }: MeetingRoomProps) {
   }, [camTiles, focused]);
 
   const focusCameraTile = (tileKey: string) => {
+    setGalleryAnchor(Math.max(0, camTiles.findIndex(tile => tile.tileKey === tileKey)));
     setFocused(tileKey);
     // A local camera selection is an intentional escape from the shared
     // whiteboard view. Keep the board session alive, but stop following it so
@@ -946,9 +952,9 @@ export default function MeetingRoom({ onExit }: MeetingRoomProps) {
           sx={{
             height: 48,
             minHeight: 48,
-            width: 48,
-            minWidth: 48,
-            maxWidth: 48,
+            width: { xs: 40, sm: 48 },
+            minWidth: { xs: 40, sm: 48 },
+            maxWidth: { xs: 40, sm: 48 },
             p: 0,
             borderRadius: 2,
             color: danger ? "common.white" : active ? BLUE : "text.secondary",
@@ -1148,7 +1154,9 @@ export default function MeetingRoom({ onExit }: MeetingRoomProps) {
           bgcolor: pageBackground,
         }}
       >
-        <LetShareWordmark />
+        <Box sx={{ display: "flex", "@media (max-width: 439px)": { display: "none" } }}>
+          <LetShareWordmark />
+        </Box>
         <Divider orientation="vertical" flexItem sx={{ my: 1.35, display: { xs: "none", sm: "block" } }} />
         <MeetingTitle title={state.title} canEdit={amHost && !inBreakout && state.stage === "in-meeting"} onSave={(value) => meetingManager.updateMeetingTitle(value)} />
         {inBreakout && <Chip label={t("meeting.breakoutChip", "分组讨论")} size="small" color="warning" variant="outlined" />}
@@ -1228,8 +1236,9 @@ export default function MeetingRoom({ onExit }: MeetingRoomProps) {
             </IconButton>
           </Tooltip>
           <IconButton
+            data-testid={isMobileBp && !panelOpen && !stageFocusMode && !minutesExpanded ? "meeting-panel-toggle" : undefined}
             onClick={() => setPanelOpen((open) => !open)}
-            aria-label={t("meeting.panelOpen", "打开面板")}
+            aria-label={panelOpen ? t("meeting.panelClose", "收起面板") : t("meeting.panelOpen", "打开面板")}
             sx={{ display: { md: "none" }, color: panelOpen ? BLUE : "text.secondary", bgcolor: panelOpen ? alpha(BLUE, 0.1) : "transparent" }}
           >
             {panelOpen ? <CloseIcon /> : <ChatIcon />}
@@ -1358,8 +1367,8 @@ export default function MeetingRoom({ onExit }: MeetingRoomProps) {
                   onClick={() => {
                     const next = !stageFocusMode;
                     setStageFocusMode(next);
-                    if (next) setPanelOpen(false);
-                    else setPanelOpen(true);
+                    if (next) panelBeforeFocus.current = panelOpen;
+                    setPanelOpen(!next && !isMobileBp && panelBeforeFocus.current);
                   }}
                   sx={{ width: 40, height: 40, color: stageFocusMode ? BLUE : "text.secondary", bgcolor: stageBackground, border: `1px solid ${alpha(BLUE, 0.12)}` }}
                 >
@@ -1443,7 +1452,7 @@ export default function MeetingRoom({ onExit }: MeetingRoomProps) {
                   )}
                 </Stack>
               ) : (
-              <VideoWall tiles={camTiles} focusedUniqId={focusId} onSelectFocus={focusCameraTile} formFactor={formFactor} />
+              <VideoWall tiles={camTiles} anchor={galleryAnchor} onPage={setGalleryAnchor} onSelectFocus={focusCameraTile} />
               )}
               </Box>
             </Box>
@@ -1465,7 +1474,7 @@ export default function MeetingRoom({ onExit }: MeetingRoomProps) {
         </MotionConfig>
         </MeetingStageMotionContext.Provider>
 
-        {!panelOpen && !stageFocusMode && !minutesExpanded && (
+        {!isMobileBp && !panelOpen && !stageFocusMode && !minutesExpanded && (
           <Tooltip title={t("meeting.panelOpen", "打开面板")}>
             <IconButton
               data-testid="meeting-panel-toggle"
@@ -1639,7 +1648,7 @@ export default function MeetingRoom({ onExit }: MeetingRoomProps) {
           }
         }, whiteboardOn, false, state.stage !== "in-meeting", "meeting-whiteboard-toggle")}
         {meetingId && control(<LinkIcon />, t("meeting.inviteAction", "邀请"), () => setInviteOpen(true), false, false, false, "meeting-invite-open")}
-        {control(panelOpen ? <CloseIcon /> : <ChatIcon />, panelOpen ? t("meeting.panelClose", "收起面板") : t("meeting.panelOpen", "打开面板"), () => setPanelOpen((value) => !value), panelOpen)}
+        {!isMobileBp && control(panelOpen ? <CloseIcon /> : <ChatIcon />, panelOpen ? t("meeting.panelClose", "收起面板") : t("meeting.panelOpen", "打开面板"), () => setPanelOpen((value) => !value), panelOpen)}
         {LIVE_CAPTIONS_ENABLED && control(<ClosedCaptionOutlinedIcon />, t("meeting.liveCaptionsToolbar", "字幕与翻译"), () => { if (!captionsOpen && !captionsActive) setPersonalCaptions(true); setCaptionsOpen(!captionsOpen); }, captionsActive, false, state.stage !== "in-meeting", "meeting-live-captions-toolbar")}
          {control(<AutoAwesomeIcon />, t("meeting.aiMinutes", "AI 会议纪要"), () => setMinutesExpanded((value) => !value), minutesExpanded, false, state.stage !== "in-meeting", "meeting-ai-minutes-open")}
         </Box>

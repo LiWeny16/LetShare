@@ -14,13 +14,16 @@ export function egressVideoLimit(level: EgressLevel, members: number, sources = 
 
 type VoiceState = {
   constrained: boolean; healthySamples: number; applying: boolean;
-  pending?: { members: number; level: EgressLevel };
+  pending?: { members: number; level: EgressLevel; openMics: number };
 };
 const publishers = new WeakMap<RTCPeerConnection, VoiceState>();
 const managed = new WeakSet<RTCRtpSender>();
 
-export function voiceBitrate(members: number, constrained: boolean, level: EgressLevel = 0): number {
-  if (level === 3) return 10_000;
+export function voiceBitrate(members: number, constrained: boolean, level: EgressLevel = 0, openMics = 1): number {
+  // 95 outgoing audio streams (20 members, 5 speakers) reached ~3.05 Mbps
+  // including transport overhead at 10 kbps. Only tighten under actual SFU
+  // pressure: an open mic by itself need not be sending speech.
+  if (level === 3) return openMics * (members - 1) >= 90 ? 8_000 : 10_000;
   if (level === 2) return 12_000;
   if (level === 1) return 16_000;
   if (constrained || members >= 16) return 16_000;
@@ -65,12 +68,12 @@ function sampleVoiceNetwork(state: VoiceState, stats: RTCStatsReport): void {
   }
 }
 
-export async function updateVoiceBandwidth(pc: RTCPeerConnection, members: number, stats?: RTCStatsReport, level: EgressLevel = 0): Promise<void> {
+export async function updateVoiceBandwidth(pc: RTCPeerConnection, members: number, stats?: RTCStatsReport, level: EgressLevel = 0, openMics = 1): Promise<void> {
   if (pc.signalingState !== "stable" || typeof pc.getSenders !== "function") return;
   const state: VoiceState = publishers.get(pc) ?? { constrained: false, healthySamples: 0, applying: false };
   publishers.set(pc, state);
   if (state.applying) {
-    state.pending = { members, level };
+    state.pending = { members, level, openMics };
     return;
   }
   state.applying = true;
@@ -83,7 +86,7 @@ export async function updateVoiceBandwidth(pc: RTCPeerConnection, members: numbe
       const params = sender.getParameters();
       const encoding = params.encodings?.[0];
       if (!encoding || params.encodings.length !== 1) continue;
-      const target = music ? undefined : voiceBitrate(members, state.constrained, level);
+      const target = music ? undefined : voiceBitrate(members, state.constrained, level, openMics);
       if (encoding.maxBitrate === target) continue;
       if (music) delete encoding.maxBitrate;
       else encoding.maxBitrate = target;
@@ -98,6 +101,6 @@ export async function updateVoiceBandwidth(pc: RTCPeerConnection, members: numbe
     state.applying = false;
     const pending = state.pending;
     state.pending = undefined;
-    if (pending) await updateVoiceBandwidth(pc, pending.members, undefined, pending.level);
+    if (pending) await updateVoiceBandwidth(pc, pending.members, undefined, pending.level, pending.openMics);
   }
 }

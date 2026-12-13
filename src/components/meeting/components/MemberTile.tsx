@@ -21,10 +21,13 @@ interface MemberTileProps {
   onFocus: () => void;
 }
 
-/**
- * 单块成员视频瓦片：视频/头像 + 左下名字标签 + 右下音/视频状态图标。
- * 焦点（说话人/当前视角）瓦片用主色描边高亮；屏幕共享瓦片 contain 显示。
- */
+const avatarColors = ["#3374cd", "#167e83", "#6d62b9", "#b46143", "#377d65", "#a35679"];
+
+function avatarLabel(name: string) {
+  const text = name.trim();
+  return /^[\u3400-\u9fff]{2,4}$/.test(text) ? text.slice(-2) : Array.from(text)[0]?.toUpperCase();
+}
+
 export function MemberTile({ tile, isFocused, onFocus }: MemberTileProps) {
   const theme = useTheme();
   const { t } = useTranslation();
@@ -39,6 +42,9 @@ export function MemberTile({ tile, isFocused, onFocus }: MemberTileProps) {
     if (!motionEnabled) setLayoutMoving(false);
   }, [motionEnabled]);
 
+  const label = avatarLabel(tile.name);
+  const colorIndex = Array.from(tile.uniqId).reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 997, 0) % avatarColors.length;
+  const selfControls = tile.isSelf && !tile.isScreen;
   const showVideo = tile.cameraOn
     && tile.videoStream != null
     && tile.videoStream.getVideoTracks().some((track) => track.readyState === "live");
@@ -86,7 +92,7 @@ export function MemberTile({ tile, isFocused, onFocus }: MemberTileProps) {
 
   const controlSx = {
     width: 40, height: 40, p: 0, color: "#fff", bgcolor: "transparent",
-    "&::before": { content: '""', position: "absolute", width: compact ? 28 : 40, height: compact ? 28 : 40, borderRadius: "50%", bgcolor: alpha("#0b1729", 0.65) },
+    "&::before": { content: '""', position: "absolute", width: compact ? 28 : 32, height: compact ? 28 : 32, borderRadius: "50%", bgcolor: alpha("#0b1729", 0.65) },
     "&:hover": { bgcolor: "transparent" },
     "&:hover::before": { bgcolor: alpha("#0b1729", 0.82) },
     "&.Mui-disabled": { color: alpha("#fff", 0.55), bgcolor: "transparent" },
@@ -131,41 +137,31 @@ export function MemberTile({ tile, isFocused, onFocus }: MemberTileProps) {
       }}
       sx={{
         position: "relative",
-        borderRadius: 2,
+        borderRadius: "10px",
         overflow: "hidden",
         bgcolor: theme.palette.mode === "dark" ? alpha(theme.palette.common.white, 0.08) : "#eef2f7",
         aspectRatio: tile.isScreen || tile.isExpanded ? "auto" : "16 / 9",
         height: tile.isScreen || tile.isExpanded ? "100%" : undefined,
         minHeight: 0,
-        outline: isFocused
-          ? `2px solid ${theme.palette.primary.main}`
-          : tile.isSpeaking
-            ? `2px solid #22c55e`
-            : "none",
-        outlineOffset: -2,
-        boxShadow: isFocused
-          ? `0 0 0 4px ${alpha(theme.palette.primary.main, 0.18)}`
-          : tile.isSpeaking
-            ? "0 0 0 3px rgba(34, 197, 94, 0.18)"
-            : "0 2px 8px rgba(20, 28, 42, 0.08)",
-        animation: motionEnabled && tile.isSpeaking ? "meeting-speaking-pulse 1100ms ease-in-out infinite" : "none",
-        "@keyframes meeting-speaking-pulse": {
-          "0%, 100%": { outlineColor: "#22c55e", boxShadow: "0 0 0 0 rgba(34, 197, 94, 0)" },
-          "50%": { outlineColor: "#86efac", boxShadow: "0 0 0 4px rgba(34, 197, 94, 0.22)" },
-        },
         cursor: "pointer",
-        "&::after": { content: '""', position: "absolute", inset: 0, zIndex: 4, border: "1px solid rgba(32, 43, 59, 0.16)", borderRadius: "inherit", pointerEvents: "none" },
-        "@media (prefers-reduced-motion: reduce)": { animation: "none" },
+        "&::after": {
+          content: '""', position: "absolute", inset: 0, zIndex: 4, pointerEvents: "none", borderRadius: "inherit",
+          border: tile.isSpeaking ? "2px solid #19ab70" : isFocused ? `2px solid ${theme.palette.primary.main}` : "1px solid rgba(97, 115, 144, 0.09)",
+        },
+        // Touch users can tap a tile to focus it, then use the fullscreen action.
+        "& .tile-fullscreen": { opacity: isFocused || tile.isScreen ? 1 : 0, pointerEvents: isFocused || tile.isScreen ? "auto" : "none" },
+        "&:hover .tile-fullscreen, &:focus-within .tile-fullscreen, &:fullscreen .tile-fullscreen": { opacity: 1, pointerEvents: "auto" },
         "&:focus-visible": { outline: `2px solid ${theme.palette.primary.main}`, outlineOffset: 2 },
       }}
     >
       <Tooltip title={isFullscreen ? t("meeting.exitFullscreen", "退出全屏") : t("meeting.fullscreen", "全屏查看")}>
         <IconButton
+          className="tile-fullscreen"
           data-testid="meeting-member-fullscreen"
           aria-label={isFullscreen ? t("meeting.exitFullscreen", "退出全屏") : t("meeting.fullscreen", "全屏查看")}
           onKeyDown={(event) => event.stopPropagation()}
           onClick={(event) => { event.stopPropagation(); toggleTileFullscreen(); }}
-          sx={{ ...controlSx, position: "absolute", top: compact ? 0 : 8, left: compact ? 0 : undefined, right: compact ? undefined : 8, zIndex: 3, visibility: layoutMoving ? "hidden" : "visible" }}
+          sx={{ ...controlSx, position: "absolute", top: compact ? 0 : 4, right: compact ? 0 : 4, zIndex: 3, visibility: layoutMoving ? "hidden" : "visible" }}
         >
           {isFullscreen ? <FullscreenExitIcon fontSize="small" /> : <FullscreenIcon fontSize="small" />}
         </IconButton>
@@ -194,47 +190,45 @@ export function MemberTile({ tile, isFocused, onFocus }: MemberTileProps) {
             alignItems: "center",
             justifyContent: "center",
             boxSizing: "border-box",
-            pb: compact && tile.isSelf && !tile.isScreen ? "40px" : 0,
-            bgcolor: theme.palette.mode === "dark" ? theme.palette.background.paper : "#eef2f7",
+            pb: compact ? "24px" : "16px",
+            bgcolor: theme.palette.mode === "dark" ? alpha(theme.palette.common.white, 0.08) : "#edf1f6",
           }}
         >
-          <motion.div layout={motionEnabled}>
-            <Avatar sx={{ width: compact ? 36 : 56, height: compact ? 36 : 56, bgcolor: theme.palette.primary.main, fontSize: compact ? 16 : 24 }}>
-              {tile.name?.slice(0, 1).toUpperCase() || <PersonIcon />}
+          <motion.div key={motionEnabled ? "animated" : "still"} layout={motionEnabled}>
+            <Avatar sx={{
+              width: compact ? 40 : 56, height: compact ? 40 : 56, color: "#fff", fontWeight: 600,
+              bgcolor: tile.isSelf ? theme.palette.primary.main : avatarColors[colorIndex],
+              fontSize: label?.length === 2 ? (compact ? 14 : 18) : (compact ? 18 : 24),
+            }}>
+              {label || <PersonIcon />}
             </Avatar>
           </motion.div>
         </Box>
       )}
 
-      {/* 左下：名字标签（屏幕共享瓦片加标识） */}
       <Box
+        data-testid="meeting-tile-label"
         sx={{
-          position: "absolute",
-          left: compact ? 4 : 8,
-          bottom: 8,
-          px: 1,
-          py: 0.25,
-          borderRadius: 1,
-          bgcolor: alpha("#000", 0.55),
-          color: "#fff",
-          fontSize: 12,
-          fontWeight: 600,
-          maxWidth: tile.isSelf && !tile.isScreen ? `calc(100% - ${compact ? 88 : 100}px)` : "70%",
-          overflow: "hidden",
-          textOverflow: "ellipsis",
-          whiteSpace: "nowrap",
-          display: "flex",
-          alignItems: "center",
-          gap: 0.5,
+          position: "absolute", left: compact ? 6 : 10, bottom: compact ? 6 : 10,
+          px: showVideo ? 1 : 0, py: 0.25, borderRadius: "6px",
+          bgcolor: showVideo ? alpha("#0b1729", 0.68) : "transparent",
+          color: showVideo ? "#fff" : "text.primary", fontSize: 12, fontWeight: 600,
+          maxWidth: selfControls ? `calc(100% - ${compact ? 92 : 108}px)` : "calc(100% - 20px)",
+          display: "flex", alignItems: "center", gap: 0.5, boxSizing: "border-box",
         }}
       >
-        {tile.isScreen && <ScreenShareIcon sx={{ fontSize: 13 }} />}
-        {tile.isScreen ? `${tile.name} · ${tile.isSelf ? "我" : ""}共享` : tile.name}
+        {tile.isScreen ? <ScreenShareIcon sx={{ fontSize: 16 }} /> : !tile.isSelf && (
+          tile.muted
+            ? <MicOffIcon titleAccess={t("meeting.mute", "静音")} sx={{ fontSize: 16, color: showVideo ? "#ffaaaa" : "error.main" }} />
+            : <MicIcon titleAccess={t("meeting.unmute", "解除静音")} sx={{ fontSize: 16, color: tile.isSpeaking ? (showVideo ? "#55edac" : "#098653") : "inherit" }} />
+        )}
+        <Box component="span" title={tile.name} sx={{ minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+          {tile.name}{tile.isScreen && ` · ${t("meeting.screenSharing", "正在共享屏幕")}`}
+        </Box>
       </Box>
 
-      {/* 右下：音/视频状态图标 */}
-      <Box sx={{ position: "absolute", right: compact ? 2 : 8, bottom: compact ? 0 : 8, display: "flex", gap: compact ? 0 : 0.5, visibility: layoutMoving ? "hidden" : "visible" }}>
-        {tile.isSelf && !tile.isScreen ? <>
+      {selfControls && (
+        <Box sx={{ position: "absolute", right: compact ? 2 : 6, bottom: compact ? 0 : 4, display: "flex", gap: compact ? 0 : 0.5, visibility: layoutMoving ? "hidden" : "visible" }}>
           <Tooltip title={tile.microphonePending ? t("meeting.microphoneOpening", "正在开启…") : tile.microphoneError ? t("meeting.microphoneRetry", "重试麦克风") : tile.muted ? t("meeting.unmute", "解除静音") : t("meeting.mute", "静音")}>
             <span><IconButton
               data-testid="meeting-self-microphone"
@@ -257,37 +251,8 @@ export function MemberTile({ tile, isFocused, onFocus }: MemberTileProps) {
               sx={controlSx}
             >{tile.cameraOn ? <VideocamIcon /> : <VideocamOffIcon />}</IconButton></span>
           </Tooltip>
-        </> : <>
-        {tile.muted && (
-          <Box
-            sx={{
-              display: "flex",
-              alignItems: "center",
-              px: 0.5,
-              borderRadius: 1,
-              bgcolor: alpha("#000", 0.55),
-              color: "#fff",
-            }}
-          >
-            <MicOffIcon sx={{ fontSize: 14 }} />
-          </Box>
-        )}
-        {!tile.cameraOn && !tile.isScreen && (
-          <Box
-            sx={{
-              display: "flex",
-              alignItems: "center",
-              px: 0.5,
-              borderRadius: 1,
-              bgcolor: alpha("#000", 0.55),
-              color: "#fff",
-            }}
-          >
-            <VideocamOffIcon sx={{ fontSize: 14 }} />
-          </Box>
-        )}
-        </>}
-      </Box>
+        </Box>
+      )}
     </Box>
     </motion.div>
   );

@@ -975,11 +975,16 @@ class MeetingManagerImpl implements MeetingManager {
     }
   }
 
+  private applyMeetingVoiceLimit(pc: RTCPeerConnection, stats?: RTCStatsReport): void {
+    const openMics = this.state.members.reduce((n, member) => n + Number(member.media?.muted === false), Number(!this.state.muted));
+    void updateVoiceBandwidth(pc, this.state.members.length + 1, stats, this.egressLevel, openMics);
+  }
+
   private applyEgressLevel(level: unknown): void {
     if (!isEgressLevel(level) || this.egressLevel === level) return;
     this.egressLevel = level;
     if (!this.pc) return;
-    void updateVoiceBandwidth(this.pc, this.state.members.length + 1, undefined, level);
+    this.applyMeetingVoiceLimit(this.pc);
     void this.applyVideoSenderParameters(this.pc).catch(() => undefined);
   }
 
@@ -1034,7 +1039,7 @@ class MeetingManagerImpl implements MeetingManager {
     try {
       const stats = await pc.getStats();
       if (this.pc !== pc) return;
-      void updateVoiceBandwidth(pc, this.state.members.length + 1, stats, this.egressLevel);
+      this.applyMeetingVoiceLimit(pc, stats);
       if (this.egressLevel) await this.applyVideoSenderParameters(pc);
       if (this.pc !== pc) return;
       let availableOutgoingBitrate: number | undefined;
@@ -2307,7 +2312,7 @@ class MeetingManagerImpl implements MeetingManager {
         void pc.setRemoteDescription({ type: "answer", sdp }).then(() => {
           if (this.pc === pc && this.publishOfferPc === pc) {
             this.flushMeetingIce("", pc);
-            void updateVoiceBandwidth(pc, this.state.members.length + 1, undefined, this.egressLevel);
+            this.applyMeetingVoiceLimit(pc);
             if (this.egressLevel) void this.applyVideoSenderParameters(pc).catch(() => undefined);
           }
         }).catch(() => undefined);

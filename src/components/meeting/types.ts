@@ -29,7 +29,7 @@ export interface MemberTileData {
   mediaControlsDisabled?: boolean;
   /** Speaking state belongs to member camera tiles, never to Active Sharing. */
   isSpeaking?: boolean;
-  /** Render this member as the selected large-stage tile. */
+  /** Fill the available grid cell or focus area instead of a 16:9 thumbnail. */
   isExpanded?: boolean;
 }
 

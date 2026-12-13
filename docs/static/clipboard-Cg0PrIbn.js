@@ -1,1 +1,0 @@
-import{t as e}from"./share-DOmdA0_W.js";export{e as readClipboard};

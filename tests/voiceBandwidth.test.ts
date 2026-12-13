@@ -46,6 +46,15 @@ test("shared pressure caps voice and video without overriding a stricter local l
   assert.ok(!isEgressLevel("3") && !isEgressLevel(-1) && !isEgressLevel(4));
 });
 
+test("only critical pressure with many potential streams uses the emergency voice limit", async () => {
+  const { pc, changes } = publisher();
+  for (const [level, mics] of [[2, 5], [3, 4], [3, 5], [3, 6], [3, 4], [2, 5], [0, 20]] as const) {
+    await updateVoiceBandwidth(pc, 20, undefined, level, mics);
+  }
+  assert.deepEqual(changes, [12000, 10000, 8000, 10000, 12000, 16000]);
+  assert.equal(voiceBitrate(15, false, 3, 6), 10000);
+});
+
 test("pressure updates coalesce to the latest target during a sender write", async () => {
   const { pc, changes, sender } = publisher();
   const apply = sender.setParameters;

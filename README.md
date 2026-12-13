@@ -239,7 +239,7 @@ Every 100 ms the SFU samples outgoing datagrams across rooms. On Linux it also s
 | Below 70% | Existing room and network rules | Existing local limits |
 | 70% | 16 kbit/s | 1.2 Mbit/s divided by outgoing copies |
 | 85% | 12 kbit/s | 500 kbit/s divided by outgoing copies |
-| 95% | 10 kbit/s | 200 kbit/s divided by outgoing copies |
+| 95% | 10 kbit/s, or 8 kbit/s if open microphones × other members reaches 90 | 200 kbit/s divided by outgoing copies |
 
 The video estimates use the number of visible sources and recipients per meeting, with a 24 kbit/s minimum target before applying stricter local limits. Severe bursts bypass smoothing. A join requests extra headroom for three seconds on busy links. Recovery requires eight stable seconds per step and allows for the overhead of returning to smaller packets.
 
